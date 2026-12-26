@@ -1,106 +1,144 @@
 # India Air Quality Data Pipeline
 
-An end-to-end, deployed data engineering project: hourly weather + air-quality
-data for 8 Indian cities, orchestrated daily, transformed with dbt, tested,
-and served in a BI dashboard.
+An end-to-end data engineering pipeline that ingests hourly weather and
+air-quality data for **8 Indian cities**, transforms it with dbt, tests it for
+data quality, orchestrates it daily with Airflow, and serves it in a Metabase
+dashboard.
 
-**Business questions it answers**
-- Which city had the worst air this week, and how many "unhealthy hours" did it have?
-- Does wind speed / humidity actually correlate with PM2.5 in Delhi in winter?
-- What is the 30-day AQI trend per city, and which city is improving?
+![Metabase dashboard](screenshots/dashboard.png)
+
+## Key findings (first run: 19–26 Dec 2026)
+
+From the first 1,536 hourly readings loaded by the pipeline:
+
+- **Delhi's air was hazardous.** On 23 Dec, Delhi averaged **425.5 US AQI**
+  over the day, peaking at **486** — deep in the "hazardous" band.
+- **Delhi and Kolkata dominated the worst days.** Every one of the 10 worst
+  city-days in the dataset belonged to Delhi or Kolkata, and on each of those
+  days, **all 24 hours** were in the unhealthy range (AQI > 150) — there was
+  no clean-air window at any hour.
+- **The dashboard tracks exposure, not just averages.** Alongside daily mean
+  and peak AQI, the fact table counts *unhealthy hours* per city per day, and a
+  scatter chart explores how wind speed relates to PM2.5 concentration.
+
+> Snapshot note: figures above are from the initial 8-day backfill. The
+> pipeline refreshes daily, so current values will differ.
 
 ## Architecture
 
 ```
-Open-Meteo APIs (free, no key)
+Open-Meteo APIs (free, no API key)
   weather + air quality, hourly, 8 cities
         |
         v
-  src/extract.py        Python, retries with backoff on HTTP 429
+  src/extract.py     Python · retries with exponential backoff on HTTP 429
         |  data/raw/*.csv
         v
-  src/load.py           idempotent UPSERT -> Postgres raw_air_quality
+  src/load.py        Idempotent UPSERT -> PostgreSQL `raw_air_quality`
         |
         v
-  dbt                   stg_air_quality (view) -> fct_daily_air_quality (table)
-        |               + not-null / range tests
+  dbt                stg_air_quality (view, AQI categories)
+        |            -> fct_daily_air_quality (table, daily aggregates)
+        |            + 7 data-quality tests (not-null, AQI range)
         v
-  Metabase dashboard    AQI trend, city ranking, unhealthy hours, PM2.5 vs wind
+  Metabase           AQI trend · city ranking · wind vs PM2.5
 
-Orchestration: Airflow DAG `air_quality_pipeline`, daily 01:00 IST
+Orchestration: Apache Airflow DAG `air_quality_pipeline`, daily 01:00 IST
                extract >> load >> dbt run >> dbt test
 CI:            GitHub Actions smoke-tests extraction + `dbt parse` on every push
 ```
 
-## Stack
+![Airflow DAG run](screenshots/airflow-dag.png)
 
-Python · PostgreSQL · Apache Airflow · dbt · Docker Compose · Metabase · GitHub Actions
-Cloud upgrade path: BigQuery (warehouse) + Cloud Composer/Astronomer (Airflow) + Looker Studio.
+## Tech stack
 
-## Run it locally (free, ~15 minutes)
+| Layer | Tools |
+|---|---|
+| Ingestion | Python (stdlib `urllib`, no API key needed) |
+| Warehouse | PostgreSQL 16 |
+| Transformation | dbt (staging view + daily fact table, tested) |
+| Orchestration | Apache Airflow 2.9 |
+| Dashboard | Metabase |
+| Infrastructure | Docker Compose (Postgres + Airflow + Metabase) |
+| CI | GitHub Actions |
+
+Cities covered: Delhi, Mumbai, Bengaluru, Chennai, Kolkata, Hyderabad, Pune,
+Ahmedabad. Metrics per hour: temperature, humidity, wind speed, PM2.5, PM10,
+carbon monoxide, nitrogen dioxide, ozone, and US AQI.
+
+## Engineering decisions
+
+- **Idempotent loads** — the loader UPSERTs on `(city, timestamp)`, so
+  re-running any day updates rows instead of duplicating them. Safe retries
+  and backfills (`extract.py --days 30`) come free.
+- **Data tests gate the dashboard** — `dbt test` is the last DAG task; if
+  quality checks fail, the run fails loudly instead of publishing bad data.
+- **Rate-limit handling** — the extractor retries HTTP 429 responses with
+  exponential backoff and respects `Retry-After`.
+- **Raw → staging → mart layering** — raw API data lands untouched, dbt
+  staging cleans and categorizes it, and the daily fact table is what BI reads.
+- **Live data, not a static CSV** — the dashboard changes every day as the
+  scheduled DAG ingests new readings.
+
+## Run it locally
+
+Prerequisites: Docker Desktop and Python 3.10+.
 
 ```bash
-# 1. Start Postgres + Airflow + Metabase
+# 1. Start PostgreSQL + Airflow + Metabase
 docker compose up -d
 
-# 2. Airflow UI:  http://localhost:8080   (user: admin, password from:
-#    docker compose exec airflow cat /opt/airflow/standalone_admin_password.txt)
-#    Metabase:    http://localhost:3000   (connect to postgres:5432, db air_quality,
-#    user/password: airflow / airflow)
-
-# 3. Or run the pipeline steps manually:
+# 2. Backfill a week of data and load it
 pip install -r requirements.txt
-python src/extract.py --days 7        # backfill a week so charts look real
-python src/load.py data/raw/air_quality_$(date +%F).csv
+python src/extract.py --days 7
+python src/load.py data/raw/air_quality_<today>.csv
+
+# 3. Build and test the dbt models
 cp dbt/profiles.yml.example dbt/profiles.yml
 cd dbt && dbt deps --profiles-dir . && dbt run --profiles-dir . && dbt test --profiles-dir .
 ```
 
-In Airflow, unpause `air_quality_pipeline` and trigger it once manually to
-prove the DAG works end to end, then let the daily schedule take over.
+Then open:
 
-## Build plan (10-14 days, 1-2 hrs/day)
+- **Airflow** — http://localhost:8080 (user `admin`; password in
+  `/opt/airflow/standalone_admin_password.txt` inside the container).
+  Unpause `air_quality_pipeline` and trigger a run to see the full chain.
+- **Metabase** — http://localhost:3000. Connect PostgreSQL with host
+  `postgres`, port `5432`, database `air_quality`, user/password
+  `airflow` / `airflow`, then chart `analytics.fct_daily_air_quality`.
 
-| Days | Milestone | Done when |
-|---|---|---|
-| 1-2 | Extract + load | CSV lands in Postgres; re-running creates no duplicates |
-| 3-4 | dbt models + tests | `dbt run` and `dbt test` pass; daily fact table exists |
-| 5-6 | Airflow DAG | One manual trigger runs all 4 tasks green |
-| 7-8 | Metabase dashboard | 4 charts: AQI trend, city ranking, unhealthy hours, PM2.5 vs wind |
-| 9-10 | Deploy | DAG running on a schedule (see below); dashboard link is shareable |
-| 11-14 | Polish | README screenshots, architecture diagram, 3 written insights |
+> Windows note: keep the project outside the `Documents` folder (e.g.
+> `C:\dev\`). Windows Defender's Controlled Folder Access can block Git from
+> writing there.
 
-## Deployment options (pick one)
+## Project structure
 
-1. **Free / portfolio (recommended first):** Run Docker Compose on your laptop
-   or a free-tier VM (Oracle Cloud Always Free / GCP e2-micro), expose Metabase
-   read-only, screenshot everything for GitHub.
-2. **Cloud-native (stronger resume):** Load into **BigQuery** (free tier:
-   10 GB storage, 1 TB queries/month), swap `dbt-postgres` for `dbt-bigquery`,
-   schedule with **Astronomer** trial or Cloud Scheduler + Cloud Run job,
-   dashboard in **Looker Studio** (free, shareable link).
-3. **Managed Airflow:** Astronomer / MWAA if you later want production Airflow
-   without operating it yourself.
+```
+├── airflow/dags/        Airflow DAG definition
+├── dbt/
+│   ├── models/staging/  stg_air_quality (cleaned hourly view)
+│   ├── models/marts/    fct_daily_air_quality (daily fact table)
+│   └── models/schema.yml  sources + data-quality tests
+├── src/
+│   ├── extract.py       Open-Meteo API extraction with retry/backoff
+│   └── load.py          Idempotent Postgres loader (UPSERT)
+├── sql/                 Database initialization
+├── screenshots/         Dashboard and Airflow run screenshots
+├── docker-compose.yml   Postgres + Airflow + Metabase stack
+└── .github/workflows/   CI: extraction smoke test + dbt parse
+```
 
-## What makes this project stand out
+## Roadmap
 
-- **Idempotent loads** — re-running any day is safe (UPSERT on city+timestamp).
-- **Data tests gate the dashboard** — `dbt test` failure fails the DAG.
-- **Backfill support** — `extract.py --days 30` rebuilds history.
-- **Real, live data** — not a static Kaggle CSV; the dashboard changes daily.
-- **Rate-limit handling** — exponential backoff on HTTP 429.
+- [ ] Cloud deployment: BigQuery warehouse + Looker Studio dashboard with a
+      shareable public link
+- [ ] Scheduled cloud execution (Cloud Run job / managed Airflow) so the
+      pipeline runs without a local machine
+- [ ] AQI threshold alerting (Slack/email when a city crosses AQI 200)
+- [ ] More cities and CPCB station data; `dim_city` dimension table
+- [ ] dbt source freshness checks and Great Expectations validations
 
-## Resume bullet (copy/adapt)
+## Data source
 
-> Built and deployed an end-to-end data pipeline (Python, Airflow, dbt,
-> PostgreSQL, Docker) ingesting hourly air-quality/weather data for 8 Indian
-> cities from Open-Meteo APIs, with idempotent loads, dbt data-quality tests,
-> GitHub Actions CI, and a Metabase dashboard tracking AQI trends and
-> unhealthy-hour exposure.
-
-## Next upgrades
-
-- Add CPCB station data or more cities; add a `dim_city` dimension table.
-- Alerting: Slack/email when a city's AQI crosses 200 (Airflow callback).
-- Data quality: Great Expectations checks + freshness SLA in dbt sources.
-- Partition/cluster the warehouse table by date and city (BigQuery version).
+[Open-Meteo](https://open-meteo.com/) weather and air-quality APIs — free,
+no API key required. AQI values are US AQI.
