@@ -1,0 +1,15 @@
+# Copy to profiles.yml (never commit real credentials).
+# Defaults work from your laptop; docker-compose sets DBT_HOST/DBT_PORT
+# so the same file also works inside the Airflow container.
+air_quality:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('DBT_HOST', 'localhost') }}"
+      port: "{{ env_var('DBT_PORT', '5433') | int }}"
+      user: airflow
+      password: airflow
+      dbname: air_quality
+      schema: analytics
+      threads: 4

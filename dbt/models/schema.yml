@@ -1,0 +1,30 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: public
+    tables:
+      - name: raw_air_quality
+
+models:
+  - name: stg_air_quality
+    columns:
+      - name: city
+        tests: [not_null]
+      - name: timestamp
+        tests: [not_null]
+      - name: us_aqi
+        tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 1000
+
+  - name: fct_daily_air_quality
+    columns:
+      - name: city
+        tests: [not_null]
+      - name: reading_date
+        tests: [not_null]
+      - name: avg_aqi
+        tests: [not_null]

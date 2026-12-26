@@ -1,0 +1,17 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Smoke-test extraction (live free API, no key)
+        run: python src/extract.py --days 1
+      - name: Validate dbt project parses
+        run: |
+          cp dbt/profiles.yml.example dbt/profiles.yml
+          cd dbt && dbt deps --profiles-dir . && dbt parse --profiles-dir .

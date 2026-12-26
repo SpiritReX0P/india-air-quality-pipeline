@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: air_quality
+    ports:
+      - "5433:5432"   # host 5433 avoids clashing with a local Postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 5s
+      retries: 10
+
+  airflow:
+    image: apache/airflow:2.9.3
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/air_quality
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Kolkata
+      DATABASE_URL: postgresql://airflow:airflow@postgres:5432/air_quality
+      DBT_HOST: postgres
+      DBT_PORT: "5432"
+      TZ: Asia/Kolkata
+      _PIP_ADDITIONAL_REQUIREMENTS: "psycopg2-binary dbt-postgres"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - .:/opt/airflow/project
+    command: standalone   # demo mode; use webserver+scheduler for production
+
+  metabase:
+    image: metabase/metabase:latest
+    depends_on:
+      - postgres
+    environment:
+      MB_DB_TYPE: h2   # fine for a portfolio demo
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:
