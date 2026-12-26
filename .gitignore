@@ -8,3 +8,4 @@ __pycache__/
 .venv/
 dbt/logs/
 dbt/.user.yml
+backup-local/
